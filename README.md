@@ -1,146 +1,234 @@
 # CareerPilot
 
-Full-lifecycle job-search platform (human-in-the-loop; not an auto-apply bot).
+A backend API for running a job search from start to finish: collecting jobs, scoring how well
+they fit, tracking applications and preparing for interviews. A person stays in charge of every
+step. CareerPilot drafts and recommends, but it never applies to a job or sends anything on
+someone's behalf.
 
-See the architecture plan: `~/.commandcode/plans/jobflow-architecture.md`.
+> **Status:** the backend API is complete for the scope in [docs/STATUS.md](docs/STATUS.md). The web
+> frontend and the browser extension are **not built yet**, so today you use it through the HTTP
+> API and its interactive docs at `/docs`.
 
-> Current status: **increments 0 → 8.2** plus the **Greenhouse/Lever/Ashby/SmartRecruiters ATS source
-> adapters** and the **RSS/Atom + Google-PSE discovery sources with a leads lifecycle** — auth,
-> profile/career goal/deal-breakers, resume upload/parse/versioning + ATS-safe export,
-> Greenhouse/Lever/Ashby/SmartRecruiters + user-URL job ingestion with dedupe, a leads
-> (New→Queued→Captured→Dismissed) discovery layer (RSS/Atom feeds + a feature-flagged Google-PSE
-> source with a daily quota + 24 h query cache), lifecycle expiry re-checks, LLM job analysis,
-> deterministic match scoring (non-Active jobs never recommended), an event-sourced application
-> tracker with bookmarklet/paste-URL capture, an email notification
-> layer, resume tailoring with deterministic fact-grounding + diff/apply, grounded cover letters with
-> revision lineage + per-claim decisions, a deterministic ATS analyzer (/100 + parse test) with
-> persisted report snapshots,
-> interview kits + practice rubric
-> feedback
-> + a STAR bank, skill-gap demand analysis (with marginal-coverage gain) + a daily plan (with a
-> learning roadmap) and a weekly review, a Command Center,
-> a contacts CRM + grounded outreach/referral drafts, a follow-ups view with snooze/mark-done + a
-> persisted in-app
-> notification center (auto-refreshed on a Celery-beat schedule, with email digests),
-> provider-abstracted email
-> classification + calendar suggestions, scheduled
-> (idempotent digest) alerts, application analytics & rejection intelligence (funnel/rates with
-> per-dimension breakdowns, a period filter, a rejection-reason breakdown, and A/B tests), and a
-> transparent, resettable personalized ranking. Frontend and browser
-> extension are not started. See `docs/STATUS.md` for the checkpoint.
+## Problem
 
-## Prerequisites
+A serious job search spreads across dozens of careers pages, several resume versions, a
+spreadsheet of applications, and notes about contacts and interviews. The same job appears on
+several sites, listings close without notice, and it's hard to tell which resume or which source
+is actually working. CareerPilot keeps all of this in one model:
 
-- Docker Desktop
-- Python 3.11+
+- Jobs from many sources, with duplicates merged.
+- Clear, explainable reasons why a job fits.
+- An application history you can analyse.
 
-## 1. Start infrastructure
+## Features
 
-From the repo root:
+**Collecting jobs**
+- Adapters for the public job APIs of **Greenhouse, Lever, Ashby and SmartRecruiters**. Any other
+  job URL can be pasted; it is fetched politely (`robots.txt` respected, timeouts) and read from
+  its JSON-LD structured data.
+- **Deduplication** by canonical URL, plus a content hash of the normalized title, company
+  (legal suffixes such as Inc or Pvt removed) and location.
+- **Leads**: discovery sources (RSS/Atom feeds, and Google Programmable Search behind a feature
+  flag with a daily quota and a 24-hour cache) produce leads that move through
+  `New → Queued → Captured → Dismissed`.
+- **Lifecycle re-checks** on a schedule mark jobs that have closed. Closed jobs are never
+  recommended.
+- A **bookmarklet** sends the job you're viewing to CareerPilot.
 
-```bash
-docker compose -f infra/docker-compose.yml up -d
+**Matching and ranking**
+- **Deterministic match scoring** across skills, experience, education, location, salary, domain
+  and notice period, with a reason for each part of the score. No model is involved.
+- **Deal-breakers** exclude a job outright.
+- **Personalized ranking** nudges the base score toward jobs like the ones where your
+  applications got a response (screening, interview, offer). The boost is capped, each
+  adjustment is shown, and it can be reset.
+
+**Applications and analytics**
+- An **event-sourced application tracker**: each status change is an immutable event, and the
+  current state is derived from those events.
+- **Funnel and rate analytics** by source, company, role, location, resume version or month, with
+  a rejection-reason breakdown and A/B comparison of resume versions. A minimum sample size
+  avoids misleading rates.
+- **Follow-ups** with snooze and mark-done, a **notification center**, scheduled **alert digests**
+  that don't send duplicates, and email delivery through a console or SMTP provider.
+
+**Resumes and writing**
+- Resume upload, parsing, versioning, and ATS-safe export to PDF and DOCX.
+- An **ATS analyzer** that scores a resume out of 100 against a job and runs a parse test; reports
+  are saved as snapshots.
+- **Resume tailoring and cover letters** grounded in facts from the resume. You see a diff and
+  accept or reject each claim before anything is applied.
+- Interview kits, practice feedback against a rubric, a STAR story bank, a contacts CRM, and
+  outreach and referral drafts.
+
+**Platform**
+- JWT access and refresh tokens, with **Argon2** password hashing.
+- **Per-user data isolation**: every user-owned repository filters by `user_id`.
+- **Envelope encryption** of personal text such as resumes, contacts and drafts. Each user has their
+  own data key, which is wrapped by a master key.
+- One **LLM gateway** for every model call, handling retries with backoff, validation of
+  structured output with a repair pass, and usage logging. A `mock` provider lets it run and be
+  tested without an API key.
+- The app refuses to start outside `local`/`test` while the development JWT secret or master key
+  is still set.
+
+## Tech stack
+
+| Area | Choice |
+|---|---|
+| API | Python 3.11+, FastAPI, Pydantic v2 |
+| Database | PostgreSQL 16 (pgvector image), SQLAlchemy 2, Alembic |
+| Background jobs | Celery worker and Celery beat on Redis |
+| Storage | S3-compatible object storage through boto3 (`adobe/s3mock` locally) |
+| Documents | pdfplumber, python-docx, ReportLab |
+| AI | Provider-agnostic gateway: OpenAI, or a mock provider for development and tests |
+| Quality | pytest (316 tests), Ruff, mypy, pip-audit, gitleaks in GitHub Actions |
+
+## Architecture
+
+```mermaid
+flowchart LR
+    Client["HTTP client / bookmarklet"] --> API["FastAPI<br/>app/api/v1"]
+    API --> Services["Services<br/>matching, tracking, analytics, writing"]
+    Services --> Repos["Repositories<br/>(scoped by user_id)"]
+    Repos --> PG[("PostgreSQL")]
+    Services --> S3[("S3 storage<br/>resume files")]
+    Services --> GW["LLM gateway"] --> LLM["OpenAI / mock"]
+    Services --> Adapters["Job source adapters<br/>Greenhouse, Lever, Ashby,<br/>SmartRecruiters, URL, RSS"]
+    Beat["Celery beat"] --> Redis[("Redis")] --> Worker["Celery worker"]
+    Worker --> Services
 ```
 
-This brings up:
-- `db` — Postgres 16 with pgvector on `localhost:5432` (user/pass/db: `careerpilot`)
-- `redis` — Redis 7 on `localhost:6379`
+Celery beat schedules five recurring tasks: job lifecycle re-checks, alert digests, lead
+discovery, notification refresh, and notification email delivery.
 
-## 2. Run the backend
+The routes are thin. Business logic lives in `services/`, and all data access goes through
+`repositories/`. That is where per-user scoping is enforced. The full design, including the ER
+diagram and the decisions behind it, is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+## Folder structure
+
+```text
+careerpilot/
+├── backend/
+│   ├── app/
+│   │   ├── api/v1/          28 route modules (auth, jobs, matches, applications, analytics, ...)
+│   │   ├── services/        business logic
+│   │   ├── repositories/    data access, scoped by user_id
+│   │   ├── models/          SQLAlchemy models (32 tables)
+│   │   ├── schemas/         request and response models
+│   │   ├── adapters/        job source adapters, robots.txt handling, JSON-LD parsing
+│   │   ├── gateway/         LLM gateway and providers
+│   │   ├── email/           email providers (console, SMTP)
+│   │   ├── integrations/    inbox and calendar providers
+│   │   ├── workers/         Celery app and scheduled tasks
+│   │   └── core/            config, security, encryption, storage, logging
+│   ├── alembic/             migrations
+│   ├── tests/
+│   ├── Dockerfile
+│   └── pyproject.toml
+├── infra/docker-compose.yml PostgreSQL, Redis and S3 mock for local development
+└── docs/                    ARCHITECTURE.md, STATUS.md, data retention and processing notes
+```
+
+## Database design
+
+The main entities. The full ER diagram is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#c-er-diagram-mermaid).
+
+```mermaid
+erDiagram
+    users ||--o{ resume_versions : owns
+    users ||--o{ applications : tracks
+    users ||--o{ matches : has
+    companies ||--o{ jobs : posts
+    jobs ||--o{ job_sources : "found at"
+    jobs ||--o| job_analysis : "analyzed as"
+    jobs ||--o{ matches : "scored in"
+    jobs ||--o{ applications : "applied via"
+    applications ||--o{ application_events : "history"
+    discovery_sources ||--o{ leads : produces
+    users ||--o{ contacts : knows
+```
+
+## API
+
+The full, interactive reference is at `http://localhost:8000/docs` while the API is running.
+Everything is under `/api/v1` and needs a bearer token, except health checks and registration and
+login.
+
+| Area | Main endpoints |
+|---|---|
+| System | `GET /health`, `GET /ready` |
+| Auth | `POST /auth/register`, `/auth/login`, `/auth/refresh`, `GET /auth/me` |
+| Profile | `GET/PUT /profile`, `/career-goals`, `/deal-breakers` |
+| Resumes | `POST/GET /resumes`, `GET /resumes/{id}/export?format=pdf\|docx`, `POST /resumes/{id}/tailor`, `/resumes/{id}/ats-report` |
+| Jobs | `POST /jobs` (paste a URL), `POST /jobs/capture`, `GET /jobs`, `POST /jobs/{id}/refresh`, `/analyze`, `/match` |
+| Discovery | `POST/GET /discovery-sources`, `POST /discovery-sources/{id}/run`, `GET /leads`, `POST /leads/{id}/capture`, `/dismiss` |
+| Matching | `GET /matches`, `POST /matches/recompute`, `GET /ranking`, `POST /ranking/reset` |
+| Applications | `POST/GET /applications`, `POST/GET /applications/{id}/events` |
+| Analytics | `GET /analytics/funnel`, `/rates`, `/rejections`, `/rejection-reasons`, `/ab-test` |
+| Writing | `/cover-letters`, `/tailor-runs`, `/outreach-drafts` (each with decisions and apply steps) |
+| Interview | `/interview-kits`, `/practice-sessions`, `/star-stories` |
+| Planning | `GET /skill-gap`, `/learning-roadmap`, `/daily-plan`, `/weekly-review`, `/command-center` |
+| CRM and alerts | `/contacts`, `/follow-ups`, `/alerts`, `/notifications`, `/integrations`, `/emails`, `/calendar-suggestions` |
+
+## Running it locally
+
+Requirements: Docker and Python 3.11+.
 
 ```bash
+# 1. PostgreSQL, Redis and the S3 mock
+docker compose -f infra/docker-compose.yml up -d
+
+# 2. The API
 cd backend
 python -m venv .venv
-# Windows: .venv\Scripts\activate    |  macOS/Linux: source .venv/bin/activate
+source .venv/bin/activate          # Windows: .venv\Scripts\activate
 pip install -e ".[dev]"
 cp .env.example .env
-uvicorn app.main:app --reload
+alembic upgrade head
+uvicorn app.main:app --reload      # http://localhost:8000/docs
+
+# 3. Background jobs (optional, separate terminals)
+celery -A app.workers.celery_app worker --loglevel=info
+celery -A app.workers.celery_app beat --loglevel=info
 ```
 
-## 3. Check it's alive
+`curl http://localhost:8000/health` returns `{"status":"ok"}`.
 
-```bash
-curl http://localhost:8000/health
-# {"status":"ok"}
-```
+## Configuration
 
-Interactive API docs: http://localhost:8000/docs
+Settings are environment variables with the `CAREERPILOT_` prefix. They're read from
+`backend/.env`, and [backend/.env.example](backend/.env.example) lists them all. The most
+important ones:
 
-## Database migrations
+| Variable | Purpose |
+|---|---|
+| `CAREERPILOT_ENVIRONMENT` | `local` / `test` allow the development secrets; anything else requires real ones |
+| `CAREERPILOT_DATABASE_URL`, `CAREERPILOT_REDIS_URL` | PostgreSQL and Redis connections |
+| `CAREERPILOT_JWT_SECRET_KEY`, `CAREERPILOT_MASTER_KEY` | Token signing key and encryption master key |
+| `CAREERPILOT_S3_*` | Object storage for uploaded resumes |
+| `CAREERPILOT_LLM_PROVIDER` | `mock` (no key needed) or `openai` with `CAREERPILOT_OPENAI_API_KEY` |
+| `CAREERPILOT_EMAIL_PROVIDER` | `console` (logs only) or `smtp` |
+| `CAREERPILOT_ENABLE_*` | Feature flags for URL ingestion, ATS adapters, RSS and Google discovery |
+
+## Tests
 
 ```bash
 cd backend
-alembic upgrade head        # apply migrations 0001..0016
-alembic revision --autogenerate -m "your change"
+pytest                  # 316 tests; in-memory SQLite and the mock LLM, no Docker needed
+ruff check . && ruff format --check .
+mypy app
 ```
 
-> Requires the `db` container to be running.
+CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs lint, the format check, mypy, the
+tests, `pip-audit` for vulnerable dependencies and `gitleaks` for committed secrets on every push.
 
-## Tests and checks
+## Future improvements
 
-```bash
-cd backend
-pytest                       # unit + API tests (uses in-memory SQLite, no Docker needed)
-ruff check .                 # lint
-ruff format --check .        # formatting
-mypy app                     # type check
-```
-
-## Endpoints (v1)
-
-- System: `GET /health` · `GET /ready`
-- Auth: `POST /api/v1/auth/register` · `/login` · `/refresh` · `GET /api/v1/auth/me`
-- Profile: `GET/PUT /api/v1/profile` · `/career-goals` · `/deal-breakers`
-- Resumes: `POST /api/v1/resumes` · `GET /api/v1/resumes` · `GET /api/v1/resumes/{id}` ·
-  `GET /api/v1/resumes/{id}/export?format=pdf|docx` · `POST /api/v1/resumes/{id}/tailor` ·
-  `GET /api/v1/resumes/{id}/ats-report?job_id=` · `POST /api/v1/resumes/{id}/ats-report` (persist)
-- ATS reports: `GET /api/v1/ats-reports?resume_version_id=&job_id=&limit=&offset=` ·
-  `GET /api/v1/ats-reports/{id}`
-- Jobs: `POST /api/v1/jobs` (paste a URL; Greenhouse/Lever/Ashby/SmartRecruiters use their public
-  APIs) · `POST /api/v1/jobs/capture` (paste a URL; create/update the job + start an application) ·
-  `GET /api/v1/jobs?status=` · `GET /api/v1/jobs/{id}` ·
-  `/sources` · `POST /{id}/refresh` · `POST /{id}/analyze` · `GET /{id}/analysis` · `POST /{id}/match`
-- Leads: `POST/GET /api/v1/discovery-sources` · `DELETE /api/v1/discovery-sources/{id}` ·
-  `POST /api/v1/discovery-sources/{id}/run` · `GET /api/v1/leads?status=` · `GET /api/v1/leads/{id}` ·
-  `POST /api/v1/leads/{id}/capture` · `POST /api/v1/leads/{id}/dismiss`
-- Matches: `GET /api/v1/matches` · `GET /api/v1/matches/{id}` · `POST /api/v1/matches/recompute`
-- Applications: `POST /api/v1/applications` · `GET /api/v1/applications` ·
-  `GET /api/v1/applications/{id}` · `POST/GET /api/v1/applications/{id}/events`
-- Tailoring: `GET /api/v1/tailor-runs/{id}` · `POST /api/v1/tailor-runs/{id}/decisions` ·
-  `POST /api/v1/tailor-runs/{id}/apply`
-- Cover letters: `POST /api/v1/cover-letters` · `GET /api/v1/cover-letters?job_id=&limit=&offset=` ·
-  `GET /api/v1/cover-letters/{id}` · `POST /api/v1/cover-letters/{id}/revise` ·
-  `DELETE /api/v1/cover-letters/{id}` · `POST /api/v1/cover-letters/{id}/decisions` ·
-  `POST /api/v1/cover-letters/{id}/apply`
-- Interview: `POST/GET /api/v1/interview-kits` · `GET /api/v1/interview-kits/{id}` ·
-  `POST/GET /api/v1/practice-sessions` · `GET /api/v1/practice-sessions/{id}` ·
-  `POST/GET /api/v1/star-stories` · `GET/PUT/DELETE /api/v1/star-stories/{id}` ·
-  `POST /api/v1/star-stories/draft`
-- Insights: `GET /api/v1/skill-gap` · `GET /api/v1/learning-roadmap` · `GET /api/v1/daily-plan` ·
-  `GET /api/v1/weekly-review`
-- Command Center: `GET /api/v1/command-center`
-- CRM: `POST/GET /api/v1/contacts` · `GET/PUT/DELETE /api/v1/contacts/{id}` ·
-  `GET /api/v1/follow-ups` · `POST /api/v1/follow-ups/{id}/snooze` · `POST /api/v1/follow-ups/{id}/done` ·
-  `POST/GET /api/v1/outreach-drafts` ·
-  `GET /api/v1/outreach-drafts/{id}` · `POST /api/v1/outreach-drafts/{id}/send`
-- Email/Cal: `POST/GET /api/v1/integrations` · `DELETE /api/v1/integrations/{id}` ·
-  `POST /api/v1/integrations/{id}/sync` · `GET /api/v1/emails?status=` · `GET /api/v1/emails/{id}` ·
-  `POST /api/v1/emails/{id}/suggest|accept|dismiss` · `POST/GET /api/v1/calendar-suggestions` ·
-  `POST /api/v1/calendar-suggestions/{id}/confirm|dismiss`
-- Alerts: `POST/GET /api/v1/alerts` · `GET/PUT/DELETE /api/v1/alerts/{id}` ·
-  `POST /api/v1/alerts/{id}/preview` · `POST /api/v1/alerts/{id}/run` ·
-  `GET /api/v1/alerts/{id}/runs` · `POST /api/v1/alerts/unsubscribe/{token}`
-- Analytics: `GET /api/v1/analytics/funnel?by=&since=&until=` · `/rates?by=&since=&until=` ·
-  `/rejections?by=source|company|role|location|resume_version|month&since=&until=` ·
-  `/rejection-reasons` · `/ab-test?by=`
-- Ranking: `GET /api/v1/ranking?limit=` · `POST /api/v1/ranking/reset`
-- Notifications: `POST /api/v1/notifications/test` · `GET /api/v1/notifications?unread=` ·
-  `GET /api/v1/notifications/unread-count` · `POST /api/v1/notifications/refresh` ·
-  `POST /api/v1/notifications/deliver` ·
-  `POST /api/v1/notifications/read-all` · `POST /api/v1/notifications/{id}/read` ·
-  `DELETE /api/v1/notifications/{id}`
-
-## LLM gateway
-
-All model calls go through one gateway (`app/gateway`). Set `CAREERPILOT_LLM_PROVIDER` to
-`mock` (no key, default in `.env.example`) or `openai` (needs `CAREERPILOT_OPENAI_API_KEY`).
+- A web frontend (Next.js) and a browser extension, both planned and not started.
+- Semantic matching with embeddings in pgvector, deferred until the deterministic scorer has a
+  labelled set to compare against.
+- Read-only Gmail OAuth for the inbox integration, which is behind a flag that stays off until
+  then.
+- A legal review of the data retention and processing notes in `docs/`.

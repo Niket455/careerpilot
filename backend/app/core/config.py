@@ -1,4 +1,11 @@
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# Development defaults for secrets. They are fine on a laptop and must never
+# protect real data, so Settings refuses them outside DEV_ENVIRONMENTS.
+DEV_JWT_SECRET_KEY = "dev-insecure-secret-change-me-0123456789abcdef"
+DEV_MASTER_KEY = "E4vHUnDMy5_jzV639cZBKAJuCoxLLH1XVMjKS8wfC1s="
+DEV_ENVIRONMENTS = {"local", "test"}
 
 
 class Settings(BaseSettings):
@@ -19,13 +26,13 @@ class Settings(BaseSettings):
 
     cors_origins: str = "http://localhost:3000"
 
-    jwt_secret_key: str = "dev-insecure-secret-change-me-0123456789abcdef"
+    jwt_secret_key: str = DEV_JWT_SECRET_KEY
     jwt_algorithm: str = "HS256"
     access_token_ttl_minutes: int = 15
     refresh_token_ttl_days: int = 7
 
     # Fernet master key wrapping each user's data key (dev default; override in prod).
-    master_key: str = "E4vHUnDMy5_jzV639cZBKAJuCoxLLH1XVMjKS8wfC1s="
+    master_key: str = DEV_MASTER_KEY
 
     # S3-compatible object storage (adobe/s3mock locally).
     s3_endpoint_url: str = "http://localhost:9090"
@@ -101,6 +108,25 @@ class Settings(BaseSettings):
     llm_request_timeout_seconds: float = 30.0
     llm_max_retries: int = 3
     openai_api_key: str | None = None
+
+    @model_validator(mode="after")
+    def _reject_dev_secrets_outside_dev(self) -> "Settings":
+        if self.environment in DEV_ENVIRONMENTS:
+            return self
+        insecure = [
+            name
+            for name, value, default in (
+                ("CAREERPILOT_JWT_SECRET_KEY", self.jwt_secret_key, DEV_JWT_SECRET_KEY),
+                ("CAREERPILOT_MASTER_KEY", self.master_key, DEV_MASTER_KEY),
+            )
+            if value == default
+        ]
+        if insecure:
+            raise ValueError(
+                f"{', '.join(insecure)} still set to the development default; "
+                f"set a real value when CAREERPILOT_ENVIRONMENT={self.environment!r}"
+            )
+        return self
 
     @property
     def cors_origin_list(self) -> list[str]:
