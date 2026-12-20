@@ -1,0 +1,11 @@
+# Secret scanning rules for gitleaks (run in CI).
+[extend]
+useDefault = true
+
+[allowlist]
+description = """
+The development-only encryption master key, published on purpose in
+backend/app/core/config.py and backend/.env.example. Settings refuses it
+unless CAREERPILOT_ENVIRONMENT is local or test, so it never protects real data.
+"""
+regexes = ['''E4vHUnDMy5_jzV639cZBKAJuCoxLLH1XVMjKS8wfC1s=''']
